@@ -1,84 +1,101 @@
 import { createSlice } from "@reduxjs/toolkit";
 
-const userSlice = createSlice({
-  name: "users",
-
-  initialState: {
-    visibleUsers:  [],
-    prefetched:    [],
-    loading:       false,
-    error:         null,
-    hasMore:       true,
-    nextStart:     0,
-    slowNetwork:   false,
-    filteredUsers: [],   // [John, Johnny]
-    searchQuery:   "",   // current search text
-  },
+const slice = createSlice({
+  name: "hms",
+initialState: {
+  visiblePatients: [],
+  prefetched:      [],
+  hasMore:         true,
+  nextStart:       0,
+  pageSize:        5,
+  loading:         false,
+  error:           null,
+  isOnline:        true,
+  offlineQueue:    [],
+  formStatus:      null,
+  doctors:         [],        // ← this must be here
+  selectedPatient: null,
+  detailLoading:   false,
+},
 
   reducers: {
+    setLoading:  (s, a) => { s.loading = a.payload; },
+    setError:    (s, a) => { s.error = a.payload; s.loading = false; },
 
-    setLoading(state, action) {
-      state.loading = action.payload; //dispatch(setLoading(true))
+    // Called after first API call (page 1 data)
+    setInitialPatients(state, action) {
+      state.visiblePatients = action.payload.patients;
+      state.nextStart       = action.payload.nextStart;
+      state.prefetched      = [];
+      state.hasMore         = true;
+      state.loading         = false;
+      state.error           = null;
+      console.log("[Reducer] Initial patients loaded:", action.payload.patients.length);
     },
 
-    setInitialUsers(state, action) {
-      state.visibleUsers  = action.payload.users; //users currently shown on screen.
-      state.nextStart     = action.payload.nextStart;
-      state.prefetched    = [];
-      state.hasMore       = true;
-      state.loading       = false; // stop loading spinner
-      state.filteredUsers = [];
-      state.searchQuery   = ""; // Reset
-    },
-
+    // Called when background prefetch completes
     setPrefetched(state, action) {
       state.prefetched = action.payload;
       state.hasMore    = action.payload.length > 0;
-      console.log("[Reducer] Prefetch stored:", action.payload.length, "users | hasMore:", state.hasMore);
+      console.log("[Reducer] Prefetched:", action.payload.length, "| hasMore:", state.hasMore);
     },
 
-    setMoreUsers(state) {
-      state.visibleUsers = [...state.visibleUsers, ...state.prefetched];
-      state.nextStart    = state.nextStart + state.prefetched.length;
-      state.prefetched   = [];
-      console.log("[Reducer] Visible:", state.visibleUsers.length, "| Next start:", state.nextStart);
+    // Called when user clicks next page — move prefetched → visible
+    loadNextPage(state) {
+      state.visiblePatients = state.prefetched;
+      state.nextStart       = state.nextStart + state.prefetched.length;
+      state.prefetched      = [];
+      console.log("[Reducer] Page advanced. Showing:", state.visiblePatients.length, "| Next fetch from:", state.nextStart);
     },
 
-    setSlowNetwork(state, action) {
-      state.slowNetwork = action.payload;
-      console.log("[Reducer] Slow network:", action.payload);
+    // Called when user goes back — re-fetch previous page
+    // (or you can keep a page history cache — keeping it simple for now)
+    setVisiblePatients(state, action) {
+      state.visiblePatients = action.payload;
+      state.loading         = false;
+      console.log("[Reducer] Visible patients updated:", action.payload.length);
     },
 
-    // new — stores filtered results and current query
-    setSearchResults(state, action) {
-      state.searchQuery   = action.payload.query;
-      state.filteredUsers = action.payload.results; //Stores users matching search.
-      console.log("[Reducer] Search results:", action.payload.results.length, "| Query:", action.payload.query);
+    // ── untouched below ──
+    setNetworkStatus(state, action) {
+      state.isOnline = action.payload;
+      console.log("[Reducer] Network:", action.payload ? "ONLINE" : "OFFLINE");
     },
 
-    // new — clears search, shows all users again
-    clearSearch(state) {
-      state.searchQuery   = "";
-      state.filteredUsers = [];
-      console.log("[Reducer] Search cleared — showing all users");
+    addToQueue(state, action) {
+      state.offlineQueue.push({ ...action.payload, queuedAt: Date.now() });
+      console.log("[Reducer] Queued. Total:", state.offlineQueue.length);
     },
 
-    setError(state, action) {
-      state.error   = action.payload;
-      state.loading = false;
+    clearQueue(state) {
+      console.log("[Reducer] Queue flushed:", state.offlineQueue.length, "items.");
+      state.offlineQueue = [];
+    },
+
+    setFormStatus(state, action) {
+      state.formStatus = action.payload;
+    },
+
+    setDetailLoading: (s, a) => { s.detailLoading = a.payload; },
+
+    setSelectedPatient(state, action) {
+      state.selectedPatient = action.payload;
+      state.detailLoading   = false;
+      console.log("[Reducer] Detail loaded:", action.payload?.name);
+    },
+
+    clearSelectedPatient(state) {
+      state.selectedPatient = null;
+      state.detailLoading   = false;
     },
   },
 });
 
 export const {
-  setLoading,
-  setInitialUsers,
-  setPrefetched,
-  setMoreUsers,
-  setSlowNetwork,
-  setSearchResults,
-  clearSearch,
-  setError,
-} = userSlice.actions;
+  setLoading, setError,
+  setInitialPatients, setPrefetched, loadNextPage, setVisiblePatients,
+  setNetworkStatus, addToQueue, clearQueue, setFormStatus,
+  setDetailLoading, setSelectedPatient, clearSelectedPatient,
+} = slice.actions;
 
-export default userSlice.reducer;
+export default slice.reducer;

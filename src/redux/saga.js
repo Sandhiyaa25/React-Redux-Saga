@@ -1,50 +1,59 @@
 import { call, put, takeLatest, fork, select, race, delay } from "redux-saga/effects";
-import { FETCH_INITIAL_USERS, FETCH_MORE_USERS, SEARCH_USERS } from "./actions";
 import {
-  setLoading, setInitialUsers, setPrefetched,
-  setMoreUsers, setSlowNetwork, setSearchResults, clearSearch, setError,
+  FETCH_PATIENTS, NEXT_PAGE, PREV_PAGE,
+  SUBMIT_PATIENT_FORM, SET_NETWORK_STATUS, FETCH_PATIENT_DETAILS,
+} from "./actions";
+import {
+  setLoading, setError,
+  setInitialPatients, setPrefetched, loadNextPage, setVisiblePatients,
+  setNetworkStatus, addToQueue, clearQueue, setFormStatus,
+  setDetailLoading, setSelectedPatient,
 } from "./reducer";
 
+const API      = "http://localhost:3001";
 const PAGE_SIZE = 5;
-const API_URL   = "https://jsonplaceholder.typicode.com/users";
-const TIMEOUT   = 3000;
 
-const fetchUsersAPI = (start, limit) =>
-  fetch(`${API_URL}?_start=${start}&_limit=${limit}`).then(r => r.json());
+const fetchPatientsAPI    = (start, limit) =>
+  fetch(`${API}/patients?_start=${start}&_limit=${limit}`)
+    .then(r => { if (!r.ok) throw new Error("Failed to fetch"); return r.json(); });
 
+const fetchPatientByIdAPI = (id) =>
+  fetch(`${API}/patients/${id}`)
+    .then(r => { if (!r.ok) throw new Error("Patient not found"); return r.json(); });
+
+const submitFormAPI = (d) =>
+  fetch(`${API}/patients`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(d),
+  }).then(r => { if (!r.ok) throw new Error("Submit failed"); return r.json(); });
+
+// ── Background prefetch — silent, uses fork ──────────────────────────────────
 function* prefetchNextBatch(start) {
   try {
-    console.log("[Saga] Background prefetch from index:", start);
-    const users = yield call(fetchUsersAPI, start, PAGE_SIZE);
-    console.log("[Saga] Prefetch done:", users.length, "users ready");
-    yield put(setPrefetched(users));
+    console.log("[Saga] Background prefetch start:", start);
+    const patients = yield call(fetchPatientsAPI, start, PAGE_SIZE);
+    console.log("[Saga] Prefetch done:", patients.length, "patients ready");
+    yield put(setPrefetched(patients));
   } catch (err) {
-    console.log("[Saga] Prefetch failed silently");
+    console.log("[Saga] Prefetch failed silently:", err.message);
+    // silent fail — prefetch is best-effort
   }
 }
 
-function* fetchInitialUsersSaga() {
+// ── Feature 1: Initial load — fetch page 1 only, then prefetch page 2 ────────
+function* fetchPatientsSaga() {
   try {
-    console.log("[Saga] Fetching first", PAGE_SIZE, "users...");
+    console.log("[Saga] FETCH_PATIENTS — fetching first", PAGE_SIZE, "patients only.");
     yield put(setLoading(true));
-    yield put(setSlowNetwork(false));
 
-    const { response, timeout } = yield race({
-      response: call(fetchUsersAPI, 0, PAGE_SIZE),
-      timeout:  delay(TIMEOUT),
-    });
+    const patients = yield call(fetchPatientsAPI, 0, PAGE_SIZE);
 
-    if (timeout) {
-      console.log("[Saga] Network slow! Still waiting for API...");
-      yield put(setSlowNetwork(true));
-      const users = yield call(fetchUsersAPI, 0, PAGE_SIZE); //Fetch users anyway
-      yield put(setSlowNetwork(false));
-      yield put(setInitialUsers({ users, nextStart: PAGE_SIZE }));
-    } else {
-      console.log("[Saga] API responded fast:", response.length, "users");
-      yield put(setInitialUsers({ users: response, nextStart: PAGE_SIZE }));
-    }
+    console.log("[Saga] Page 1 loaded:", patients.length, "patients.");
+    yield put(setInitialPatients({ patients, nextStart: PAGE_SIZE }));
 
+    // Immediately prefetch page 2 in background
+    console.log("[Saga] Forking background prefetch for page 2...");
     yield fork(prefetchNextBatch, PAGE_SIZE);
 
   } catch (err) {
@@ -53,51 +62,124 @@ function* fetchInitialUsersSaga() {
   }
 }
 
-function* fetchMoreUsersSaga() {
+// ── Feature 1b: Next page — use prefetched, then prefetch the one after ──────
+function* nextPageSaga() {
   try {
-    yield put(setMoreUsers());
-    const nextStart = yield select((state) => state.users.nextStart);
-    console.log("[Saga] Load More done. Prefetching from:", nextStart);
-    yield fork(prefetchNextBatch, nextStart);
+    const { prefetched, hasMore, nextStart } = yield select(s => s.hms);
+
+    if (!hasMore || prefetched.length === 0) {
+      console.log("[Saga] No more pages.");
+      return;
+    }
+
+    console.log("[Saga] NEXT_PAGE — moving prefetched to visible. No API wait.");
+    yield put(loadNextPage()); // prefetched → visiblePatients
+
+    // nextStart is updated inside loadNextPage reducer
+    const updatedNextStart = yield select(s => s.hms.nextStart);
+    console.log("[Saga] Forking prefetch for next batch from:", updatedNextStart);
+    yield fork(prefetchNextBatch, updatedNextStart);
+
   } catch (err) {
-    console.log("[Saga] Load more error:", err.message);
+    console.log("[Saga] Next page error:", err.message);
     yield put(setError(err.message));
   }
 }
 
-// takeLatest cancels previous saga if user types again within 500ms
-function* searchUsersSaga(action) {
-  const query = action.payload;
+// ── Feature 1c: Prev page — re-fetch previous batch ──────────────────────────
+function* prevPageSaga() {
+  try {
+    const { nextStart, pageSize } = yield select(s => s.hms);
 
-  if (!query.trim()) {
-    console.log("[Saga] Search cleared");
-    yield put(clearSearch()); // show all user
+    const prevStart = nextStart - pageSize * 2;
+
+    if (prevStart < 0) {
+      console.log("[Saga] Already on first page.");
+      return;
+    }
+
+    console.log("[Saga] PREV_PAGE — re-fetching from:", prevStart);
+    yield put(setLoading(true));
+    const patients = yield call(fetchPatientsAPI, prevStart, pageSize);
+    yield put(setVisiblePatients(patients));
+
+  
+    console.log("[Saga] Prev page loaded:", patients.length, "patients.");
+
+  } catch (err) {
+    console.log("[Saga] Prev page error:", err.message);
+    yield put(setError(err.message));
+  }
+}
+
+// ── Feature 2: Offline queue — untouched ─────────────────────────────────────
+function* submitFormSaga(action) {
+  const isOnline = yield select(s => s.hms.isOnline);
+  console.log("[Saga] Form submit. Network:", isOnline ? "ONLINE" : "OFFLINE");
+
+  if (!isOnline) {
+    yield put(addToQueue(action.payload));
+    yield put(setFormStatus("queued"));
     return;
   }
 
-  // wait 500ms — if user types again takeLatest cancels this
-  console.log("[Saga] Debounce waiting 500ms for query:", query);
-  yield delay(500);
+  try {
+    yield put(setFormStatus("submitting"));
+    yield call(submitFormAPI, action.payload);
+    yield put(setFormStatus("success"));
+    yield delay(3000);
+    yield put(setFormStatus(null));
+  } catch (err) {
+    yield put(setFormStatus("error"));
+  }
+}
 
-  // 500ms passed without new keystroke — now search
-  console.log("[Saga] Debounce passed. Searching for:", query);
+function* networkStatusSaga(action) {
+  yield put(setNetworkStatus(action.payload));
+  if (!action.payload) return;
 
-  
-  const allUsers = yield select((state) => state.users.visibleUsers);
+  const queue = yield select(s => s.hms.offlineQueue);
+  if (queue.length === 0) return;
 
-  const results = allUsers.filter((user) =>
-    user.name.toLowerCase().includes(query.toLowerCase())    ||
-    user.email.toLowerCase().includes(query.toLowerCase())   ||
-    user.company.name.toLowerCase().includes(query.toLowerCase())
-  );
+  console.log("[Saga] Network restored! Flushing", queue.length, "queued forms...");
+  for (const item of queue) {
+    try {
+      yield call(submitFormAPI, item);
+    } catch (err) {
+      console.log("[Saga] Queued submit failed:", err.message);
+    }
+  }
+  yield put(clearQueue());
+  yield put(setFormStatus("success"));
+  yield delay(3000);
+  yield put(setFormStatus(null));
+}
 
-  console.log("[Saga] Found:", results.length, "users for query:", query);
-  yield put(setSearchResults({ query, results }));
+// ── Feature 3: Patient detail, takeLatest cancels fast clicks — untouched ────
+function* fetchPatientDetailSaga(action) {
+  try {
+    console.log("[Saga] Detail fetch for id:", action.payload);
+    yield put(setDetailLoading(true));
+
+    const { data, timeout } = yield race({
+      data:    call(fetchPatientByIdAPI, action.payload),
+      timeout: delay(3000),
+    });
+
+    if (timeout) throw new Error("Request timed out");
+    yield put(setSelectedPatient(data));
+  } catch (err) {
+    console.log("[Saga] Detail error:", err.message);
+    yield put(setDetailLoading(false));
+  }
 }
 
 export default function* rootSaga() {
-  console.log("[Saga] Root saga started. Watching for actions...");
-  yield takeLatest(FETCH_INITIAL_USERS, fetchInitialUsersSaga);
-  yield takeLatest(FETCH_MORE_USERS,    fetchMoreUsersSaga);
-  yield takeLatest(SEARCH_USERS,        searchUsersSaga);   // new
+  console.log("[Saga] Root saga running.");
+  yield takeLatest(FETCH_PATIENTS,        fetchPatientsSaga);
+  yield takeLatest(NEXT_PAGE,             nextPageSaga);
+  yield takeLatest(PREV_PAGE,             prevPageSaga);
+  yield takeLatest(SUBMIT_PATIENT_FORM,   submitFormSaga);
+  yield takeLatest(SET_NETWORK_STATUS,    networkStatusSaga);
+  yield takeLatest(FETCH_PATIENT_DETAILS, fetchPatientDetailSaga);
 }
